@@ -1,0 +1,645 @@
+# ============================================================
+# MOUSE FEAR-CONDITIONING ETHOGRAM + TRAJECTORY (FIXED, SIMPLE)
+# Outputs:
+#   1) output/motion_per_second.csv   -> Behaviour + Movement in Cage (Yes/No)
+#   2) output/mouse_trajectory.png    -> clean movement track (circle etc.)
+#   3) output/ethogram_summary.csv + .png
+# ============================================================
+
+import os
+import glob
+import inspect
+import cv2
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from scipy.signal import savgol_filter
+
+# ============================================================
+# CONFIG — EDIT ONLY THESE IF NEEDED
+# ============================================================
+VIDEO_PATH = "T3TONE.avi"       # your 51 s top-view video
+OUTPUT_DIR = "output"
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+
+SECONDS_TOTAL = 51
+SILENCE_END   = 19             # 0-19 s silence
+TONE_END      = 50             # 19-50 s tone
+SHOCK_END     = 51             # 50-51 s shock
+
+USE_DEEPLABCUT = True          # try DLC zero-shot first; fallback to OpenCV if needed
+LIKELIHOOD_CUT = 0.60
+
+# Scale-adaptive thresholds (normalized by mouse body length)
+MOVE_DIST_BL_THRESH   = 0.35   # >0.35 body-lengths movement in 1 s => "Yes"
+LOCOMOTION_DIST_BL    = 0.85   # >0.85 BL/s => Locomotion / Darting
+FREEZE_SPEED_BL_S     = 0.12   # below this => body stationary
+HEAD_ACTIVE_DEG_S     = 18.0   # head angle change deg/s for head tilt
+TAIL_ACTIVE_DEG_S     = 25.0   # tail angle change deg/s for tail movement
+REAR_SHRINK_RATIO     = 0.74   # body foreshortening ratio for rearing
+LOCAL_MOTION_THRESH   = 6.0    # frame-diff local activity threshold (head/tail/paw)
+
+# ============================================================
+# 0. FIND VIDEO
+# ============================================================
+if not os.path.exists(VIDEO_PATH):
+    cands = glob.glob("*.avi") + glob.glob("*.mp4") + glob.glob("*.mov")
+    if not cands:
+        raise FileNotFoundError("No video found in project folder. Put your .avi here.")
+    VIDEO_PATH = cands[0]
+    print(f"[WARN] Using video: {VIDEO_PATH}")
+
+VIDEO_ABS = os.path.abspath(VIDEO_PATH)
+
+# ============================================================
+# 1. READ VIDEO INFO
+# ============================================================
+cap = cv2.VideoCapture(VIDEO_ABS)
+FPS = cap.get(cv2.CAP_PROP_FPS)
+if not FPS or np.isnan(FPS) or FPS <= 0:
+    FPS = 30.0
+N_FRAMES = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+ret0, frame0 = cap.read()
+if not ret0:
+    cap.release()
+    raise RuntimeError("Cannot read first frame of video.")
+FRAME_H, FRAME_W = frame0.shape[:2]
+cap.release()
+print(f"[INFO] {VIDEO_ABS} | FPS={FPS:.2f} | Frames={N_FRAMES} | Size={FRAME_W}x{FRAME_H}")
+
+# ============================================================
+# 2. TRY DEEPLABCUT ZERO-SHOT SUPERANIMAL
+# ============================================================
+dlc_kp = {}
+dlc_source = None
+
+if USE_DEEPLABCUT:
+    try:
+        import deeplabcut
+        print("[INFO] DLC version:", deeplabcut.__version__)
+        sig = inspect.signature(deeplabcut.video_inference_superanimal)
+        kwargs = {
+            "videotype": os.path.splitext(VIDEO_ABS)[1].lstrip(".") or "avi",
+            "pcutoff": LIKELIHOOD_CUT,
+            "video_adapt": False,
+        }
+        if "superanimal_name" in sig.parameters:
+            kwargs["superanimal_name"] = "superanimal_topviewmouse"
+        elif "super_animal" in sig.parameters:
+            kwargs["super_animal"] = "superanimal_topviewmouse"
+        if "model_name" in sig.parameters:
+            kwargs["model_name"] = "hrnet_w32"
+        if "detector_name" in sig.parameters:
+            kwargs["detector_name"] = "fasterrcnn_resnet50_fpn_v2"
+
+        print("[INFO] Running DeepLabCut SuperAnimal inference...")
+        deeplabcut.video_inference_superanimal([VIDEO_ABS], **kwargs)
+        print("[INFO] DLC inference finished.")
+
+        # Find DLC output files
+        search_dirs = {
+            os.path.dirname(VIDEO_ABS),
+            os.path.join(os.path.dirname(VIDEO_ABS), "videos_prediction"),
+            OUTPUT_DIR,
+        }
+        h5s, csvs = [], []
+        for sd in search_dirs:
+            if os.path.isdir(sd):
+                for root, _, files in os.walk(sd):
+                    for fn in files:
+                        low = fn.lower()
+                        full = os.path.join(root, fn)
+                        if low.endswith(".h5") and ("dlc" in low or "superanimal" in low):
+                            h5s.append(full)
+                        if low.endswith(".csv") and ("dlc" in low or "superanimal" in low):
+                            csvs.append(full)
+        h5s = sorted(set(h5s), key=os.path.getmtime, reverse=True)
+        csvs = sorted(set(csvs), key=os.path.getmtime, reverse=True)
+
+        df_raw = None
+        if h5s:
+            try:
+                df_raw = pd.read_hdf(h5s[0])
+                dlc_source = h5s[0]
+            except Exception as e:
+                print("[WARN] H5 read failed:", e)
+        if df_raw is None and csvs:
+            # detect 3 or 4 header rows
+            with open(csvs[0], "r", encoding="utf-8", errors="ignore") as f:
+                lines = [f.readline() for _ in range(6)]
+            hrows = 0
+            for ln in lines[:5]:
+                toks = ln.split(",")[1:4]
+                num = 0
+                for t in toks:
+                    try:
+                        float(t)
+                        num += 1
+                    except Exception:
+                        pass
+                if num >= 2:
+                    break
+                hrows += 1
+            hrows = max(1, min(hrows, 4))
+            df_raw = pd.read_csv(csvs[0], header=list(range(hrows)))
+            dlc_source = csvs[0]
+
+        if df_raw is not None:
+            # parse MultiIndex or flat columns
+            if isinstance(df_raw.columns, pd.MultiIndex):
+                for col in df_raw.columns:
+                    parts = [str(c).strip().lower() for c in col]
+                    coord = None
+                    ci = None
+                    for idx in range(len(parts)-1, -1, -1):
+                        if parts[idx] in ("x", "y", "likelihood"):
+                            coord = parts[idx]
+                            ci = idx
+                            break
+                    if coord is None:
+                        continue
+                    bp = None
+                    if ci is not None and ci-1 >= 0 and parts[ci-1] not in ("scorer", "individuals", "individual"):
+                        bp = parts[ci-1]
+                    if not bp:
+                        for p in parts[:ci]:
+                            if p not in ("scorer", "individuals", "individual", "", "nan"):
+                                bp = p
+                                break
+                    if not bp:
+                        continue
+                    val = pd.to_numeric(df_raw[col], errors="coerce").to_numpy(dtype=float)
+                    dlc_kp.setdefault(bp, {})[coord] = val
+            else:
+                for c in df_raw.columns:
+                    cl = str(c).lower()
+                    if cl.endswith("_x"):
+                        base = cl[:-2]
+                        # find y and likelihood
+                        ycol = pcol = None
+                        for cc in df_raw.columns:
+                            ccl = str(cc).lower()
+                            if base in ccl and ccl.endswith("_y"):
+                                ycol = cc
+                            if base in ccl and ccl.endswith("_likelihood"):
+                                pcol = cc
+                        if ycol:
+                            dlc_kp.setdefault(base, {})["x"] = pd.to_numeric(df_raw[c], errors="coerce").to_numpy(float)
+                            dlc_kp[base]["y"] = pd.to_numeric(df_raw[ycol], errors="coerce").to_numpy(float)
+                            dlc_kp[base]["p"] = pd.to_numeric(df_raw[pcol], errors="coerce").to_numpy(float) if pcol else np.ones(len(df_raw))
+
+        print(f"[INFO] Parsed DLC keypoints: {list(dlc_kp.keys())[:15]}")
+    except Exception as e:
+        print("[WARN] DeepLabCut failed or unavailable:", repr(e))
+        dlc_kp = {}
+
+def get_bp(kp, names):
+    for n in names:
+        if n in kp:
+            return n
+    for n in names:
+        for k in kp:
+            if n in k:
+                return k
+    return None
+
+# ============================================================
+# 3. EXTRACT TRACK (DLC if good, else OpenCV robust tracker)
+# ============================================================
+bx = by = hx = hy = tbx = tby = tex = tey = None
+body_len_series = None
+local_head_motion = local_tail_motion = local_body_motion = None
+track_source = "DLC"
+
+if dlc_kp:
+    body_name = get_bp(dlc_kp, ["mid_back", "body_center", "center", "neck", "nose"])
+    head_name = get_bp(dlc_kp, ["nose", "head_center", "left_ear", "right_ear"])
+    tb_name   = get_bp(dlc_kp, ["tail_base", "tail1"])
+    te_name   = get_bp(dlc_kp, ["tail_end", "tail3", "tail2", "tail_center"])
+    if body_name and "x" in dlc_kp[body_name]:
+        n = min(N_FRAMES, len(dlc_kp[body_name]["x"]))
+        p = dlc_kp[body_name].get("p", np.ones(n))[:n]
+        valid = np.mean(p >= LIKELIHOOD_CUT)
+        print(f"[INFO] DLC body keypoint '{body_name}' valid fraction: {valid*100:.1f}%")
+        if valid >= 0.45:
+            def clean_xy(part):
+                if not part or part not in dlc_kp or "x" not in dlc_kp[part]:
+                    return None, None
+                x = dlc_kp[part]["x"][:n].copy()
+                y = dlc_kp[part]["y"][:n].copy()
+                pv = dlc_kp[part].get("p", np.ones(n))[:n]
+                x[pv < LIKELIHOOD_CUT] = np.nan
+                y[pv < LIKELIHOOD_CUT] = np.nan
+                x = pd.Series(x).interpolate(limit_direction="both").bfill().ffill().to_numpy(float)
+                y = pd.Series(y).interpolate(limit_direction="both").bfill().ffill().to_numpy(float)
+                return x, y
+
+            bx, by = clean_xy(body_name)
+            hx, hy = clean_xy(head_name)
+            tbx, tby = clean_xy(tb_name)
+            tex, tey = clean_xy(te_name)
+            if hx is None:
+                hx, hy = bx.copy(), by.copy()
+            if tbx is None:
+                tbx, tby = bx.copy(), by.copy()
+            if tex is None:
+                tex, tey = tbx.copy(), tby.copy()
+            if bx is not None and (np.nanstd(bx) > 2 or np.nanstd(by) > 2):
+                N_FRAMES = n
+                FRAME_W, FRAME_H = int(max(np.nanmax(bx)+50, FRAME_W*0.2)), int(max(np.nanmax(by)+50, FRAME_H*0.2))
+            else:
+                bx = None  # poor track, fallback
+        else:
+            bx = None
+
+# ---- OpenCV temporal-median background tracker (very reliable for top-view) ----
+if bx is None:
+    track_source = "OpenCV"
+    print("[INFO] Using OpenCV temporal-median tracker...")
+    cap = cv2.VideoCapture(VIDEO_ABS)
+    n = N_FRAMES
+
+    # Sample ~80 frames to build clean median background
+    sample_idx = np.linspace(0, max(n-1, 0), min(80, max(n, 1))).astype(int)
+    samples = []
+    for idx in sample_idx:
+        cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
+        ok, fr = cap.read()
+        if ok:
+            g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+            samples.append(g)
+    bg = np.median(np.stack(samples, axis=0), axis=0).astype(np.uint8) if samples else np.zeros((FRAME_H, FRAME_W), np.uint8)
+
+    bx = np.full(n, np.nan)
+    by = np.full(n, np.nan)
+    hx = np.full(n, np.nan)
+    hy = np.full(n, np.nan)
+    tbx = np.full(n, np.nan)
+    tby = np.full(n, np.nan)
+    tex = np.full(n, np.nan)
+    tey = np.full(n, np.nan)
+
+    prev_center = None
+    prev_head = None
+    prev_gray = None
+    last_valid = (FRAME_W / 2.0, FRAME_H / 2.0)
+    last_head = None
+    last_tail = None
+
+    cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+    for i in range(n):
+        ok, fr = cap.read()
+        if not ok:
+            break
+        gray = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+        blur = cv2.GaussianBlur(gray, (5, 5), 0)
+        diff = cv2.absdiff(blur, bg)
+        # adaptive threshold
+        thr_val = max(18, int(np.percentile(diff, 97) * 0.45))
+        _, mask = cv2.threshold(diff, thr_val, 255, cv2.THRESH_BINARY)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+
+        cnts, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best_c = None
+        best_score = -1e9
+        min_area = max(30, int(0.0003 * FRAME_W * FRAME_H))
+        for c in cnts:
+            area = cv2.contourArea(c)
+            if area < min_area:
+                continue
+            M = cv2.moments(c)
+            if M["m00"] <= 0:
+                continue
+            cx = M["m10"] / M["m00"]
+            cy = M["m01"] / M["m00"]
+            if prev_center is not None:
+                d = np.hypot(cx - prev_center[0], cy - prev_center[1])
+                score = area - 15.0 * d
+            else:
+                score = area
+            if score > best_score:
+                best_score = score
+                best_c = c
+
+        if best_c is not None and cv2.contourArea(best_c) >= min_area:
+            M = cv2.moments(best_c)
+            cx = M["m10"] / M["m00"]
+            cy = M["m01"] / M["m00"]
+            bx[i], by[i] = cx, cy
+            prev_center = (cx, cy)
+            last_valid = (cx, cy)
+
+            # ellipse / orientation
+            if len(best_c) >= 5:
+                (ex, ey), (ma, mi), angle = cv2.fitEllipse(best_c)
+                rad = np.deg2rad(angle)
+                dx = 0.5 * ma * np.cos(rad)
+                dy = 0.5 * ma * np.sin(rad)
+                p1 = np.array([ex - dx, ey - dy])
+                p2 = np.array([ex + dx, ey + dy])
+
+                # Choose head end: closer to prev_head if available, else wider contour end
+                if prev_head is not None:
+                    d1 = np.hypot(p1[0]-prev_head[0], p1[1]-prev_head[1])
+                    d2 = np.hypot(p2[0]-prev_head[0], p2[1]-prev_head[1])
+                    head_pt, tail_pt = (p1, p2) if d1 < d2 else (p2, p1)
+                else:
+                    # width around endpoints: head/ears have more pixels
+                    pts = best_c.reshape(-1, 2)
+                    r = max(6.0, 0.18 * ma)
+                    c1 = np.sum(np.hypot(pts[:,0]-p1[0], pts[:,1]-p1[1]) < r)
+                    c2 = np.sum(np.hypot(pts[:,0]-p2[0], pts[:,1]-p2[1]) < r)
+                    head_pt, tail_pt = (p1, p2) if c1 >= c2 else (p2, p1)
+
+                hx[i], hy[i] = head_pt
+                tbx[i], tby[i] = cx, cy
+                tex[i], tey[i] = tail_pt
+                prev_head = (head_pt[0], head_pt[1])
+                last_head = (head_pt[0], head_pt[1])
+                last_tail = (tail_pt[0], tail_pt[1])
+            else:
+                hx[i], hy[i] = cx, cy
+                tbx[i], tby[i] = cx, cy
+                tex[i], tey[i] = cx, cy
+        else:
+            # keep last position when mouse is still / merges with background
+            bx[i], by[i] = last_valid
+            hx[i], hy[i] = last_head if last_head is not None else last_valid
+            tbx[i], tby[i] = last_valid
+            tex[i], tey[i] = last_tail if last_tail is not None else last_valid
+
+        prev_gray = gray
+
+    cap.release()
+    N_FRAMES = n
+    # interpolate any NaNs
+    for arr in (bx, by, hx, hy, tbx, tby, tex, tey):
+        s = pd.Series(arr).interpolate(limit_direction="both").bfill().ffill()
+        arr[:] = s.to_numpy(float)
+
+# ============================================================
+# 4. SMOOTH & COMPUTE PER-FRAME KINEMATICS
+# ============================================================
+def smooth(arr, win_sec=0.20, poly=2):
+    arr = np.asarray(arr, dtype=float)
+    n = len(arr)
+    if n < 5:
+        return arr
+    win = max(5, int(round(FPS * win_sec)))
+    if win % 2 == 0:
+        win += 1
+    if win >= n:
+        win = n if n % 2 == 1 else n - 1
+    if win >= 5:
+        try:
+            return savgol_filter(arr, win, poly, mode="interp")
+        except Exception:
+            return arr
+    return arr
+
+bx_s = smooth(bx)
+by_s = smooth(by)
+hx_s = smooth(hx)
+hy_s = smooth(hy)
+tbx_s = smooth(tbx)
+tby_s = smooth(tby)
+tex_s = smooth(tex)
+tey_s = smooth(tey)
+
+# Body speed px/s
+vx = np.gradient(bx_s) * FPS
+vy = np.gradient(by_s) * FPS
+body_speed = np.sqrt(vx**2 + vy**2)
+body_step = body_speed / FPS
+
+# Body length = nose/head to tail_base
+raw_bl = np.sqrt((hx_s - tbx_s)**2 + (hy_s - tby_s)**2)
+# Also tail length
+raw_tl = np.sqrt((tex_s - tbx_s)**2 + (tey_s - tby_s)**2)
+valid_bl = raw_bl[np.isfinite(raw_bl) & (raw_bl > 5)]
+MEDIAN_BL = float(np.nanmedian(valid_bl)) if len(valid_bl) else max(FRAME_W * 0.12, 25.0)
+print(f"[INFO] Median body length: {MEDIAN_BL:.1f} px")
+
+# Head angle relative to body
+head_ang = np.unwrap(np.arctan2(hy_s - by_s, hx_s - bx_s))
+head_ang_vel = np.abs(np.gradient(head_ang) * FPS) * (180.0 / np.pi)
+
+# Tail angle relative to tail_base
+tail_ang = np.unwrap(np.arctan2(tey_s - tby_s, tex_s - tbx_s))
+tail_ang_vel = np.abs(np.gradient(tail_ang) * FPS) * (180.0 / np.pi)
+
+# Local frame-difference activity for stationary head/tail/grooming detection
+local_head = np.zeros(N_FRAMES)
+local_tail = np.zeros(N_FRAMES)
+local_body = np.zeros(N_FRAMES)
+
+cap = cv2.VideoCapture(VIDEO_ABS)
+prev_g = None
+for i in range(N_FRAMES):
+    ok, fr = cap.read()
+    if not ok:
+        break
+    g = cv2.cvtColor(fr, cv2.COLOR_BGR2GRAY)
+    g = cv2.GaussianBlur(g, (5, 5), 0)
+    if prev_g is not None:
+        d = cv2.absdiff(g, prev_g)
+        def patch_mean(cx, cy, rad):
+            x0 = max(0, int(cx - rad)); x1 = min(FRAME_W, int(cx + rad))
+            y0 = max(0, int(cy - rad)); y1 = min(FRAME_H, int(cy + rad))
+            if x1 > x0 and y1 > y0:
+                return float(np.mean(d[y0:y1, x0:x1]))
+            return 0.0
+        r = max(6.0, 0.25 * MEDIAN_BL)
+        local_head[i] = patch_mean(hx_s[i], hy_s[i], r)
+        local_tail[i] = patch_mean(tex_s[i], tey_s[i], r)
+        local_body[i] = patch_mean(bx_s[i], by_s[i], r * 1.2)
+    prev_g = g
+cap.release()
+
+# ============================================================
+# 5. AGGREGATE PER SECOND (0..50)
+# ============================================================
+df = pd.DataFrame({
+    "frame": np.arange(N_FRAMES),
+    "second": np.floor(np.arange(N_FRAMES) / FPS).astype(int),
+    "x": bx_s, "y": by_s,
+    "speed_px_s": body_speed,
+    "step_px": body_step,
+    "body_len": raw_bl,
+    "head_ang_vel": head_ang_vel,
+    "tail_ang_vel": tail_ang_vel,
+    "local_head": local_head,
+    "local_tail": local_tail,
+    "local_body": local_body,
+})
+
+df = df[df["second"] < SECONDS_TOTAL]
+
+def net_disp_px(group):
+    if len(group) < 2:
+        return 0.0
+    return float(np.hypot(group["x"].iloc[-1] - group["x"].iloc[0],
+                          group["y"].iloc[-1] - group["y"].iloc[0]))
+
+per_sec = df.groupby("second").agg(
+    x_start=("x", "first"),
+    y_start=("y", "first"),
+    x_end=("x", "last"),
+    y_end=("y", "last"),
+    x_mean=("x", "mean"),
+    y_mean=("y", "mean"),
+    path_dist_px=("step_px", "sum"),
+    speed_mean_px_s=("speed_px_s", "mean"),
+    speed_max_px_s=("speed_px_s", "max"),
+    body_len_mean=("body_len", "mean"),
+    head_ang_mean=("head_ang_vel", "mean"),
+    tail_ang_mean=("tail_ang_vel", "mean"),
+    local_head_mean=("local_head", "mean"),
+    local_tail_mean=("local_tail", "mean"),
+    local_body_mean=("local_body", "mean"),
+).reset_index()
+
+# Ensure all seconds 0..50 exist
+all_sec = pd.DataFrame({"second": np.arange(SECONDS_TOTAL)})
+per_sec = all_sec.merge(per_sec, on="second", how="left")
+for c in per_sec.columns:
+    if c != "second":
+        per_sec[c] = per_sec[c].interpolate(limit_direction="both").fillna(0)
+
+# Normalized metrics
+per_sec["path_BL"] = per_sec["path_dist_px"] / MEDIAN_BL
+per_sec["net_disp_BL"] = np.hypot(per_sec["x_end"] - per_sec["x_start"],
+                                  per_sec["y_end"] - per_sec["y_start"]) / MEDIAN_BL
+per_sec["speed_BL_s"] = per_sec["speed_mean_px_s"] / MEDIAN_BL
+per_sec["speed_max_BL_s"] = per_sec["speed_max_px_s"] / MEDIAN_BL
+per_sec["body_shrink_ratio"] = per_sec["body_len_mean"] / MEDIAN_BL
+
+# Phase
+per_sec["phase"] = "silence"
+per_sec.loc[per_sec["second"] >= SILENCE_END, "phase"] = "tone"
+per_sec.loc[per_sec["second"] >= TONE_END, "phase"] = "shock"
+
+# ============================================================
+# 6. MOVE IN CAGE: YES / NO
+# ============================================================
+per_sec["Movement in Cage"] = np.where(
+    (per_sec["path_BL"] >= MOVE_DIST_BL_THRESH) |
+    (per_sec["net_disp_BL"] >= 0.20) |
+    (per_sec["speed_BL_s"] >= 0.45),
+    "Yes", "No"
+)
+
+# ============================================================
+# 7. BEHAVIOUR EACH SECOND (Table 3 ethogram)
+# ============================================================
+def classify(row):
+    moving = (row["Movement in Cage"] == "Yes")
+    body_still = row["speed_BL_s"] < FREEZE_SPEED_BL_S
+
+    # Activity flags
+    head_active = (row["head_ang_mean"] > HEAD_ACTIVE_DEG_S) or (row["local_head_mean"] > LOCAL_MOTION_THRESH)
+    tail_active = (row["tail_ang_mean"] > TAIL_ACTIVE_DEG_S) or (row["local_tail_mean"] > LOCAL_MOTION_THRESH)
+    paw_groom = (row["local_body_mean"] > LOCAL_MOTION_THRESH * 1.2) and (row["path_BL"] < 0.25)
+    rearing = (0.30 < row["body_shrink_ratio"] < REAR_SHRINK_RATIO) and (not (row["speed_BL_s"] > 1.2))
+
+    # Priority based on Table 3
+    if rearing:
+        return "Rearing / Standing"
+    if moving and (row["path_BL"] >= LOCOMOTION_DIST_BL or row["speed_BL_s"] > 0.6 or row["net_disp_BL"] > 0.5):
+        return "Locomotion / Darting"
+    if body_still and tail_active and not paw_groom:
+        return "Tail Movement"
+    if body_still and (paw_groom or (head_active and row["path_BL"] < 0.20 and row["local_body_mean"] > LOCAL_MOTION_THRESH)):
+        return "Grooming / Displacement"
+    if body_still and head_active:
+        return "Freezing + Head Tilt"
+    if not moving and not head_active and not tail_active:
+        return "Rigid Freezing"
+    if moving:
+        return "Locomotion / Darting"
+    return "Rigid Freezing"
+
+per_sec["Behaviour"] = per_sec.apply(classify, axis=1)
+
+# ============================================================
+# 8. SAVE SIMPLE CSV: Behaviour + Movement in Cage
+# ============================================================
+simple_csv = per_sec.set_index("second")[["Behaviour", "Movement in Cage"]].copy()
+simple_csv.index = simple_csv.index + 1  # 1..51 seconds
+simple_csv.index.name = "Second"
+csv_path = os.path.join(OUTPUT_DIR, "motion_per_second.csv")
+simple_csv.to_csv(csv_path)
+print("[INFO] Saved:", csv_path)
+
+# ============================================================
+# 9. ETHOGRAM SUMMARY (Table 3 scoring)
+# ============================================================
+behaviors = [
+    "Rigid Freezing",
+    "Freezing + Head Tilt",
+    "Tail Movement",
+    "Locomotion / Darting",
+    "Rearing / Standing",
+    "Grooming / Displacement",
+]
+
+def count_events(series, label):
+    prev = series.shift(1).fillna("")
+    return int(((series == label) & (prev != label)).sum())
+
+rows = []
+for beh in behaviors:
+    m = per_sec["Behaviour"] == beh
+    secs = int(m.sum())
+    events = count_events(per_sec["Behaviour"], beh)
+    rows.append({
+        "Behaviour": beh,
+        "Seconds": secs,
+        "Percent_of_trial": round(100.0 * secs / SECONDS_TOTAL, 2),
+        "Event_Count": events,
+        "Frequency_per_trial": events,
+        "Silence_sec": int((m & (per_sec["phase"] == "silence")).sum()),
+        "Tone_sec": int((m & (per_sec["phase"] == "tone")).sum()),
+        "Shock_sec": int((m & (per_sec["phase"] == "shock")).sum()),
+    })
+
+etho_csv = pd.DataFrame(rows)
+etho_path = os.path.join(OUTPUT_DIR, "ethogram_summary.csv")
+etho_csv.to_csv(etho_path, index=False)
+print("[INFO] Saved:", etho_path)
+
+# Ethogram summary bar chart
+fig, ax = plt.subplots(figsize=(9, 4.5))
+ax.bar(etho_csv["Behaviour"], etho_csv["Seconds"], color="#0f4c81", edgecolor="black")
+ax.set_ylabel("Seconds")
+ax.set_title("Ethogram Summary — Seconds per Behaviour")
+ax.tick_params(axis="x", rotation=25)
+for i, v in enumerate(etho_csv["Seconds"]):
+    ax.text(i, v + 0.3, str(v), ha="center", fontsize=9)
+plt.tight_layout()
+etho_png = os.path.join(OUTPUT_DIR, "ethogram_summary.png")
+plt.savefig(etho_png, dpi=180)
+plt.close()
+print("[INFO] Saved:", etho_png)
+
+# ============================================================
+# 10. CLEAN MOUSE TRAJECTORY IMAGE (circle/line shape)
+# ============================================================
+fig, ax = plt.subplots(figsize=(8, 8))
+ax.plot(bx_s, by_s, color="#0f4c81", linewidth=1.8, alpha=0.9)
+ax.scatter([bx_s[0]], [by_s[0]], c="green", s=80, zorder=5, label="Start")
+ax.scatter([bx_s[-1]], [by_s[-1]], c="red", s=80, zorder=5, label="End")
+ax.set_title("Mouse Movement Track on Arena Surface")
+ax.set_xlabel("X (pixels)")
+ax.set_ylabel("Y (pixels)")
+ax.invert_yaxis()
+ax.set_aspect("equal")
+ax.grid(True, alpha=0.25)
+ax.legend(loc="upper right", fontsize=8)
+traj_path = os.path.join(OUTPUT_DIR, "mouse_trajectory.png")
+plt.tight_layout()
+plt.savefig(traj_path, dpi=200, bbox_inches="tight")
+plt.close()
+print("[INFO] Saved:", traj_path)
+print("DONE. Check output/ folder.")
